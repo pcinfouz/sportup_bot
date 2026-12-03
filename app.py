@@ -1,627 +1,254 @@
-"""
-SportUp Telegram bot
-Ishga tushirish:
-    pip install aiogram
-    python app.py
-Rasmlar: app.py yonida  images/  papka oching.
-Render (Web Service): bot PORT'da kichik server ochadi, shuning uchun deploy muvaffaqiyatli bo'ladi.
-"""
 import asyncio
-import json
+import logging
+import math
 import os
 import re
+import sqlite3
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
-from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.filters import Command
+from aiogram.types import Message
 from aiohttp import web
 
+# ================== SOZLAMALAR (Render > Environment) ==================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+CONTACT = os.getenv("CONTACT", "@gayratof")
+# Kanal ID (masalan -1001234567890). Bo'sh qolsa, bot admin bo'lgan barcha kanallar olinadi.
+CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0") or 0)
+# Eski postlarni botga forward qila oladigan adminlar (Telegram ID, vergul bilan)
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+DB_PATH = os.getenv("DB_PATH", "posts.db")
+PORT = int(os.getenv("PORT", "10000"))
+MAX_RESULTS = 5
 
-def _load_env(path=".env"):
-    """.env fayldan BOT_TOKEN ni o'qiydi (qo'shimcha kutubxona kerak emas)."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-    except FileNotFoundError:
-        pass
+logging.basicConfig(level=logging.INFO)
 
+# ================== BAZA ==================
+db = sqlite3.connect(DB_PATH)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS posts (
+        chat_id INTEGER,
+        message_id INTEGER,
+        group_id TEXT,
+        text TEXT,
+        PRIMARY KEY (chat_id, message_id)
+    )"""
+)
+db.commit()
 
-_load_env()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")  # .env yoki Render Environment: BOT_TOKEN=123:ABC...
-# Rasm yuklash huquqi: ADMIN_ID=123456789  (bir nechta bo'lsa vergul bilan)
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_ID", "").replace(" ", "").split(",") if x.isdigit()}
-ADMIN_USERNAME = "berdaliyew"          # buyurtma uchun yoziladigan akkaunt
-MENU_IMAGE = "images/menu.jpg"         # /start dan keyin chiqadigan rasm (ixtiyoriy)
-USERS_FILE = "users.json"              # til tanlovi saqlanadi
-
-# Aloqa raqamlari
-PHONES = ["+998 95 630 80 00", "+998 77 625 33 09", "+998 95 365 06 07"]
-PHONES_TXT = "\n".join(f"📞 {p}" for p in PHONES)
-
-# Lokatsiya: kodga yozish shart emas, Render'da Environment'ga qo'shing:
-#   LOCATION_LAT=41.311081   LOCATION_LON=69.240562   ADDRESS=Toshkent, ... (manzil matni)
-# Yoki shu yerning o'ziga raqamlarni yozing.
-def _float(name):
-    try:
-        return float(os.getenv(name, "").replace(",", "."))
-    except ValueError:
-        return None
-
-
-LOCATION_LAT = _float("LOCATION_LAT")
-LOCATION_LON = _float("LOCATION_LON")
-ADDRESS = os.getenv("ADDRESS", "").strip()
-
-# Rasmi yo'q mahsulotlarda kategoriya rasmi chiqadi (images/cat_<kategoriya>.jpg).
-FALLBACK_PHOTO = None
-
-WELCOME_IMAGE = "images/welcome.jpg"
-
-# /start -> til -> shu sahifalar ("Oldinga" / "Orqaga" tugmalari bilan) -> menyu
-INFO = {
-    "uz": [
-        (
-            "Assalomu alaykum! 👋\n\n"
-            "🏆 SportUp do'koniga xush kelibsiz!\n\n"
-            "Eng yangi sport kollektsiyalari bizda.\n"
-            "Sifatli sport kiyimlari va jihozlari — hammasi bir joyda."
-        ),
-        (
-            "💎 Nega aynan biz?\n\n"
-            "✅ Premium sifatli mahsulotlar\n"
-            "💯 Halollik foydadan ustun\n"
-            "🎁 Har bir buyurtmaga bonus\n"
-            "🚚 O'zbekiston bo'ylab yetkazib beramiz"
-        ),
-        (
-            "🛒 Qanday buyurtma beriladi?\n\n"
-            "1️⃣ Menyudan kerakli bo'limni tanlang\n"
-            "2️⃣ Modelni tanlab, rasm va narxni ko'ring\n"
-            "3️⃣ «Buyurtma berish» tugmasini bosing\n\n"
-            f"📞 Savollar uchun: @{ADMIN_USERNAME}\n{PHONES_TXT}"
-        ),
-    ],
-    "ru": [
-        (
-            "Здравствуйте! 👋\n\n"
-            "🏆 Добро пожаловать в магазин SportUp!\n\n"
-            "Самые новые спортивные коллекции у нас.\n"
-            "Качественная спортивная одежда и инвентарь — всё в одном месте."
-        ),
-        (
-            "💎 Почему именно мы?\n\n"
-            "✅ Товары премиум качества\n"
-            "💯 Честность важнее выгоды\n"
-            "🎁 Бонус к каждому заказу\n"
-            "🚚 Доставка по всему Узбекистану"
-        ),
-        (
-            "🛒 Как сделать заказ?\n\n"
-            "1️⃣ Выберите нужный раздел в меню\n"
-            "2️⃣ Выберите модель, посмотрите фото и цену\n"
-            "3️⃣ Нажмите «Заказать»\n\n"
-            f"📞 По вопросам: @{ADMIN_USERNAME}\n{PHONES_TXT}"
-        ),
-    ],
+# ================== SO'Z QIDIRUV ==================
+# Bir xil narsani bildiradigan so'zlar -> bitta asosiy so'z
+SYNONYMS = {
+    "butsi": ["butsi", "butsa", "bootsi", "buts", "sarakanojka", "sarakonojka",
+              "sarakanosha", "sarakonoshka", "sarakanoshka", "sorokonojka",
+              "futbolka oyoq", "бутса", "бутсы", "сороконожка"],
+    "shapka": ["shapka", "shapkasi", "shapochka", "шапка", "shapkalar"],
+    "suzish": ["suzish", "suzush", "suzuv", "plavaniya", "plavanie", "плавания", "плавание", "басссейн", "basseyn"],
+    "krasofka": ["krasofka", "krossovka", "krasovka", "krosofka", "кроссовки", "krossovkalar"],
+    "futbolka": ["futbolka", "futbolkasi", "футболка"],
+    "shim": ["shim", "shimi", "shortik", "shorti", "shorts", "шорты"],
+    "forma": ["forma", "formasi", "форма"],
+    "koptok": ["koptok", "koptogi", "myach", "myach", "мяч", "ball"],
+}
+STOPWORDS = {
+    "kerak", "kere", "kerek", "keraak", "menga", "bormi", "bor", "bering", "iltimos",
+    "va", "ham", "bo'lsa", "bolsa", "kerakedi", "edi", "uchun", "ushun", "akam",
+    "aka", "salom", "assalomu", "alaykum", "bir", "narsa", "bala", "bolaga", "nomi",
 }
 
-# ----------------------------------------------------------------------------
-# MATNLAR
-# ----------------------------------------------------------------------------
-T = {
-    "choose_lang": {"uz": "Tilni tanlang / Выберите язык", "ru": "Tilni tanlang / Выберите язык"},
-    "choose_cat": {"uz": "🏟 Kategoriyani tanlang:", "ru": "🏟 Выберите категорию:"},
-    "choose_prod": {"uz": "Modelni tanlang:", "ru": "Выберите модель:"},
-    "soon": {"uz": "⏳ Tez kunda!", "ru": "⏳ Скоро!"},
-    "back": {"uz": "⬅️ Orqaga", "ru": "⬅️ Назад"},
-    "prev": {"uz": "◀️ Orqaga", "ru": "◀️ Назад"},
-    "next": {"uz": "Oldinga ▶️", "ru": "Вперёд ▶️"},
-    "order": {"uz": "🛒 Buyurtma berish", "ru": "🛒 Заказать"},
-    "lang": {"uz": "🌐 Til", "ru": "🌐 Язык"},
-    "size": {"uz": "Razmer", "ru": "Размер"},
-    "quality": {"uz": "Premium sifatda", "ru": "Премиум качество"},
-    "price": {"uz": "Narx", "ru": "Цена"},
-    "bonus": {"uz": "Bonusi bilan", "ru": "С бонусом"},
-    "som": {"uz": "so'm", "ru": "сум"},
-    "negotiable": {"uz": "kelishiladi", "ru": "договорная"},
-    "contact": {"uz": "📞 Aloqa", "ru": "📞 Контакты"},
-    "location": {"uz": "📍 Lokatsiya", "ru": "📍 Локация"},
-    "write": {"uz": "✍️ Yozish", "ru": "✍️ Написать"},
-    "contact_text": {"uz": "Buyurtma va savollar uchun aloqaga chiqing:",
-                     "ru": "Для заказов и вопросов свяжитесь с нами:"},
-}
+CYR = dict(zip("абвгдежзийклмнопрстуфхцчшщыэюя",
+               ["a", "b", "v", "g", "d", "e", "j", "z", "i", "y", "k", "l", "m", "n", "o", "p",
+                "r", "s", "t", "u", "f", "x", "ts", "ch", "sh", "sh", "i", "e", "yu", "ya"]))
 
-# ----------------------------------------------------------------------------
-# KATEGORIYALAR  ("new" — Yangiliklar, mahsulotlardan o'zi yig'iladi)
-# ----------------------------------------------------------------------------
-CATEGORIES = {
-    "new":     {"uz": "🆕 Yangiliklar",           "ru": "🆕 Новинки"},
-    "boots":   {"uz": "👟 Butsilar",              "ru": "👟 Бутсы"},
-    "shin":    {"uz": "🛡 Sarakanoshkalar",       "ru": "🛡 Щитки"},
-    "kits":    {"uz": "👕 Formalar",              "ru": "👕 Форма"},
-    "protein": {"uz": "💪 Protein formalar",      "ru": "💪 Протеин / форма"},
-    "balls":   {"uz": "⚽ Toplar",                "ru": "⚽ Мячи"},
-    "shoes":   {"uz": "👟 Krasovkalar",           "ru": "👟 Кроссовки"},
-    "socks":   {"uz": "🧦 Polgetralar",           "ru": "🧦 Гетры"},
-    "dumbbell":{"uz": "🏋️ Gantellar",            "ru": "🏋️ Гантели"},
-    "swim":    {"uz": "🏊 Suzish uchun mahsulotlar", "ru": "🏊 Товары для плавания"},
-}
-
-# ----------------------------------------------------------------------------
-# MAHSULOTLAR  (shu yerga qo'shaverasiz)
-# Rasm: images/<nomi_slug>.jpg  (to'liq ro'yxat: rasm_nomlari.txt)
-# ----------------------------------------------------------------------------
-def _slug(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+CANON = {}
+for canon, words in SYNONYMS.items():
+    CANON[canon] = canon
+    for w in words:
+        CANON[w.lower()] = canon
 
 
-# "Yangiliklar" bo'limiga tushadigan mahsulotlar (nomi bo'yicha). Xohlaganingizni qo'shing/olib tashlang.
-NEW_NAMES = {
-    "Nike Phantom GX 2 Elite", "Adidas F50 Elite Laceless", "Puma Future 8 Ultimate",
-    "Adidas Trionda Pro", "Real Madrid Home", "Barcelona Home",
-    "O'zbekiston terma jamoasi", "Adidas Samba",
-}
+def normalize(text: str) -> str:
+    text = (text or "").lower().replace("ё", "е")
+    text = "".join(CYR.get(ch, ch) for ch in text)
+    text = re.sub(r"[ʻ’`‘']", "", text)  # o' g' -> o g
+    text = re.sub(r"[^a-z0-9\s]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def P(name, emoji, desc_uz, desc_ru, price=350000, sizes="39-44"):
-    """Mahsulot yasaydi. price=None bo'lsa 'Narx: kelishiladi' deb chiqadi."""
-    return {"name": name, "title": name, "emoji": emoji, "sizes": sizes, "price": price,
-            "desc": {"uz": desc_uz, "ru": desc_ru}, "photo": f"images/{_slug(name)}.jpg",
-            "new": name in NEW_NAMES}
+# Sinonimlarni ham bir xil ko'rinishga keltirib olamiz
+CANON = {normalize(k): v for k, v in CANON.items() if normalize(k)}
 
 
-def _mk(items, emoji, sizes, price=None):
-    return [P(n, emoji, du, dr, price, sizes) for n, du, dr in items]
+def tokens(text: str) -> list[str]:
+    out = []
+    norm = normalize(text)
+    for t in norm.split():
+        if t in STOPWORDS or len(t) < 2:
+            continue
+        out.append(CANON.get(t, t))
+    return out
 
 
-CATALOG = {
-    "boots": [
-        # Rasmi bor mahsulot (to'liq yozuv):
-        {"name": "F50 Shoes (Green:Black)", "title": "F50", "emoji": "💚", "sizes": "39-44",
-         "price": 350000, "photo": "images/f50_green.jpg"},
-        P("Nike Mercurial Superfly 10 / 11 Elite", "🔥", "Tezlik va ajoyib ushlanish.", "Скорость и отличное сцепление.", 350000),
-        P("Nike Mercurial Vapor 16 / 17 Elite", "🔥", "Past yoqali klassik tezkor butsa.", "Классическая скоростная модель с низким верхом.", 350000),
-        P("Nike Phantom 6 Elite", "🔥", "To'pni nazorat qilish va aniq zarba uchun.", "Для контроля мяча и точного удара.", 350000),
-        P("Nike Phantom GX 2 Elite", "🔥", "Aniq zarba va to'pni nazorat qilish uchun.", "Для точного удара и контроля мяча.", 350000),
-        P("Nike Tiempo Maestro / Legend 10 Elite", "🔥", "Yumshoq material, qulaylik va himoya.", "Мягкий материал, комфорт и защита.", 350000),
-        P("Nike Premier III", "🔥", "Hamyonbop va sifatli klassik charm model.", "Доступная классическая кожаная модель.", 350000),
-        P("Adidas Predator Elite / FT", "⚡", "Zarba aniqligi va to'pni ushlash uchun.", "Для точности удара и контроля мяча.", 350000),
-        P("Adidas F50 Hyperfast / Elite", "⚡", "Ultra-yengil tezkor butsa.", "Сверхлёгкая скоростная бутса.", 350000),
-        P("Adidas F50 Elite Laceless", "⚡", "Bog'ichsiz, ultra-yengil tezkor butsa.", "Бесшнурковая сверхлёгкая скоростная бутса.", 350000),
-        P("Adidas Copa Pure 4 / Icon 2", "⚡", "Yumshoq charm va maksimal qulaylik.", "Мягкая кожа и максимальный комфорт.", 350000),
-        P("Adidas F50 Messi Elite", "⚡", "Messi uslubidagi maxsus seriya.", "Специальная серия в стиле Месси.", 350000),
-        P("Adidas Copa Mundial", "⚡", "Modadan ketmaydigan haqiqiy klassika.", "Настоящая классика, не выходящая из моды.", 350000),
-        P("Puma Ultra Nitro 7 / Ultimate", "🐆", "Juda yengil va tezkor butsa.", "Очень лёгкая и скоростная бутса.", 350000),
-        P("Puma Future 9 Ultimate", "🐆", "Maydonda erkin harakat va kreativ o'yin uchun.", "Свобода движений и креативная игра.", 350000),
-        P("Puma Future 8 Ultimate", "🐆", "Erkin harakat va moslashuvchan tuzilma.", "Свобода движений и адаптивная конструкция.", 350000),
-        P("Puma King Ultimate", "🐆", "Zamonaviy sintetik charm, yuqori komfort.", "Современная синтетическая кожа, высокий комфорт.", 350000),
-        P("Mizuno Morelia Neo V Beta Japan", "🎌", "Premium yapon charmi, yengil va chidamli.", "Премиальная японская кожа, лёгкая и прочная.", 350000),
-        P("Mizuno Morelia II Japan", "🎌", "Klassika va tabiiy to'p sezish hissi.", "Классика и естественное чувство мяча.", 350000),
-        P("Mizuno Alpha III Japan", "🎌", "Tezkor o'yinchilar uchun yapon texnologiyasi.", "Японская технология для скоростных игроков.", 350000),
-    ],
-    "shin": _mk([
-        ("Nike Mercurial Lite", "Yengil va qulay himoya.", "Лёгкая и удобная защита."),
-        ("Nike Charge", "Ishonchli himoya, qulay mahkamlanadi.", "Надёжная защита, удобная фиксация."),
-        ("Nike J Guard-CE", "Mustahkam qobiq va yengil vazn.", "Прочная оболочка и лёгкий вес."),
-        ("Nike Protegga Flex", "Egiluvchan material, qulay o'tiradi.", "Гибкий материал, удобная посадка."),
-        ("Adidas Tiro League", "Kundalik mashg'ulotlar uchun.", "Для ежедневных тренировок."),
-        ("Adidas Predator League", "O'yin uchun yengil himoya.", "Лёгкая защита для игры."),
-        ("Adidas X League", "Tezkor o'yinchilar uchun yupqa himoya.", "Тонкая защита для скоростных игроков."),
-        ("Adidas Tiro Match", "Mashg'ulot va o'yin uchun universal.", "Универсальные для тренировок и игры."),
-        ("Puma Ultra Flex", "Egiluvchan va qulay sarakanoshka.", "Гибкие и удобные щитки."),
-        ("Puma Ultra Light", "Juda yengil, maydonda sezilmaydi.", "Очень лёгкие, на поле не чувствуются."),
-    ], "🛡", "S / M / L"),
-    "kits": _mk([
-        ("Real Madrid Home", "Oq klassik klub formasi.", "Классическая белая клубная форма."),
-        ("Barcelona Home", "Ko'k-anor rangli klub formasi.", "Клубная форма в сине-гранатовых цветах."),
-        ("Manchester City Home", "Havorang klub formasi.", "Клубная форма небесно-голубого цвета."),
-        ("Manchester United Home", "Qizil klassik klub formasi.", "Классическая красная клубная форма."),
-        ("Liverpool Home", "Qizil rangli klub formasi.", "Красная клубная форма."),
-        ("PSG Home", "To'q ko'k klub formasi.", "Тёмно-синяя клубная форма."),
-        ("Bayern Munich Home", "Qizil klub formasi.", "Красная клубная форма."),
-        ("Juventus Home", "Qora-oq chiziqli klub formasi.", "Клубная форма в чёрно-белую полоску."),
-        ("Argentina Home", "Oq-ko'k chiziqli terma jamoa formasi.", "Форма сборной в бело-голубую полоску."),
-        ("O'zbekiston terma jamoasi", "Milliy terma jamoa formasi.", "Форма национальной сборной."),
-    ], "👕", "S-XXL"),
-    "protein": _mk([
-        ("Nike Dri-FIT Trening", "Namlikni tez chiqaradigan mashg'ulot to'plami.", "Тренировочный комплект, быстро отводит влагу."),
-        ("Nike Tech Fleece", "Issiq va zamonaviy kundalik kostyum.", "Тёплый современный повседневный костюм."),
-        ("Nike Academy Kostyum", "Jamoaviy mashg'ulotlar uchun.", "Для командных тренировок."),
-        ("Nike Pro Kompressiya", "Mushaklarni qo'llab-quvvatlovchi kiyim.", "Компрессионная одежда, поддерживает мышцы."),
-        ("Adidas Tiro Trening", "Futbol mashg'ulotlari uchun klassik to'plam.", "Классический комплект для футбольных тренировок."),
-        ("Adidas Essentials Kostyum", "Qulay kundalik sport kostyumi.", "Удобный повседневный спортивный костюм."),
-        ("Adidas Techfit Kompressiya", "Elastik, tanaga yopishadigan kiyim.", "Эластичная облегающая одежда."),
-        ("Puma Team Trening", "Yengil va qulay mashg'ulot to'plami.", "Лёгкий и удобный тренировочный комплект."),
-        ("Puma Essentials Kostyum", "Har kuni kiyish uchun qulay.", "Удобный на каждый день."),
-        ("Under Armour Trening", "Nafas oladigan material, intensiv mashq uchun.", "Дышащий материал для интенсивных тренировок."),
-    ], "💪", "S-XXL"),
-    "balls": _mk([
-        ("Adidas Trionda Pro", "Trionda dizaynidagi o'yin to'pi.", "Игровой мяч в дизайне Trionda."),
-        ("Adidas Champions League Pro", "Chempionlar ligasi dizaynidagi to'p.", "Мяч в дизайне Лиги чемпионов."),
-        ("Adidas Al Rihla Pro", "Mashhur o'yin to'pi dizayni.", "Дизайн известного игрового мяча."),
-        ("Adidas Tiro Club", "Mashg'ulot uchun chidamli to'p.", "Прочный мяч для тренировок."),
-        ("Nike Flight", "Aniq parvoz va barqaror aylanish.", "Точный полёт и стабильное вращение."),
-        ("Nike Strike", "O'yin va mashg'ulot uchun.", "Для игры и тренировок."),
-        ("Nike Pitch", "Hamyonbop va chidamli to'p.", "Доступный и прочный мяч."),
-        ("Puma Orbita", "Zamonaviy dizayn, yaxshi nazorat.", "Современный дизайн, хороший контроль."),
-        ("Select Brillant Super", "Professional darajadagi to'p.", "Мяч профессионального уровня."),
-        ("Mikasa Futsal", "Zal futboli (futsal) uchun to'p.", "Мяч для зального футбола (футзал)."),
-    ], "⚽", "4 / 5"),
-    "shoes": _mk([
-        ("Nike Air Max 90", "Klassik dizayn, yumshoq taglik.", "Классический дизайн, мягкая подошва."),
-        ("Nike Air Force 1", "Har doim modada bo'lgan klassika.", "Классика, всегда в моде."),
-        ("Nike Air Max 270", "Katta Air taglik, ajoyib qulaylik.", "Большая Air-подошва, отличный комфорт."),
-        ("Nike Dunk Low", "Ko'cha uslubidagi mashhur model.", "Популярная модель в уличном стиле."),
-        ("Adidas Samba", "Zamonaviy klassik krasovka.", "Современная классика."),
-        ("Adidas Gazelle", "Yengil va uslubli kundalik model.", "Лёгкая и стильная повседневная модель."),
-        ("Adidas Superstar", "Mashhur klassik model.", "Знаменитая классика."),
-        ("Puma Suede Classic", "Zamsha material, retro uslub.", "Замша, ретро-стиль."),
-        ("New Balance 550", "Retro basketbol uslubi.", "Ретро-стиль баскетбольных кроссовок."),
-        ("New Balance 574", "Kundalik kiyish uchun juda qulay.", "Очень удобные на каждый день."),
-    ], "👟", "39-44"),
-    "socks": _mk([
-        ("Nike Matchfit", "O'yin uchun zich o'tiradigan getra.", "Игровые гетры с плотной посадкой."),
-        ("Nike Academy", "Mashg'ulot uchun chidamli getra.", "Прочные гетры для тренировок."),
-        ("Nike Squad", "Jamoa uchun qulay getra.", "Удобные командные гетры."),
-        ("Nike Strike Getra", "Yengil va nafas oladigan getra.", "Лёгкие дышащие гетры."),
-        ("Adidas Milano 23", "Klassik jamoaviy getra.", "Классические командные гетры."),
-        ("Adidas Santos 18", "Mustahkam va yumshoq getra.", "Прочные и мягкие гетры."),
-        ("Adidas Adi Sock 23", "Qulay mahkamlanadigan getra.", "Гетры с удобной фиксацией."),
-        ("Adidas Copa Zone", "Yostiqchali, qulay getra.", "Гетры с амортизацией."),
-        ("Puma Team Liga", "O'yin uchun yengil getra.", "Лёгкие игровые гетры."),
-        ("Puma Liga Core", "Hamyonbop kundalik getra.", "Доступные повседневные гетры."),
-    ], "🧦", "Universal"),
-    "dumbbell": [P(f"Gantel {n} kg", "🏋️", "Mashq uchun sport gantel.", "Спортивная гантель для тренировок.", None, f"{n} kg")
-                 for n in (2, 4, 6, 8, 10, 12, 16, 20)]
-                + [P("Yig'ma gantel 20 kg", "🏋️", "Og'irligi o'zgartiriladigan gantel to'plami.", "Наборная гантель с регулируемым весом.", None, "20 kg"),
-                   P("Yig'ma gantel 30 kg", "🏋️", "Og'irligi o'zgartiriladigan gantel to'plami.", "Наборная гантель с регулируемым весом.", None, "30 kg")],
-    "swim": _mk([
-        ("Arena Cobra Ultra ko'zoynak", "Musobaqa uslubidagi suzish ko'zoynagi.", "Очки для плавания в соревновательном стиле."),
-        ("Speedo Biofuse ko'zoynak", "Qulay o'tiradigan suzish ko'zoynagi.", "Удобные очки для плавания."),
-        ("Speedo Silikon shapka", "Silikon suzish shapkasi.", "Силиконовая шапочка для плавания."),
-        ("Arena Silikon shapka", "Chidamli silikon shapka.", "Прочная силиконовая шапочка."),
-        ("Speedo Jammer", "Erkaklar uchun suzish shortisi.", "Плавки-джаммеры для мужчин."),
-        ("Arena Jammer", "Musobaqa uchun suzish shortisi.", "Плавки-джаммеры для соревнований."),
-        ("Speedo Ayollar kupalnigi", "Ayollar uchun suzish kupalnigi.", "Женский купальник для плавания."),
-        ("Burun qisqich va quloq tiqin", "Suzishda qulaylik uchun to'plam.", "Набор для комфортного плавания."),
-        ("Speedo Suzish shippagi", "Basseyn uchun sirpanmaydigan shippak.", "Нескользящие тапочки для бассейна."),
-        ("Arena Suzish sumkasi", "Suzish buyumlari uchun sumka.", "Сумка для вещей для плавания."),
-    ], "🏊", "Universal"),
-}
-# Yangiliklar: yuqoridagi mahsulotlardan "new" belgisi borlarini yig'adi
-CATALOG["new"] = [p for items in list(CATALOG.values()) for p in items if p.get("new")]
+def search(query: str):
+    q = tokens(query)
+    if not q:
+        return []
+    q = list(dict.fromkeys(q))
+    results = []
+    rows = db.execute(
+        "SELECT chat_id, message_id, group_id, text FROM posts WHERE text != ''"
+    ).fetchall()
+    for chat_id, message_id, group_id, text in rows:
+        post_tokens = set(tokens(text))
+        post_norm = normalize(text)
+        hits = 0
+        for t in q:
+            # to'liq so'z yoki so'z boshi mos kelsa (masalan "vapor" ~ "vapors")
+            if t in post_tokens or any(p.startswith(t) or t.startswith(p) for p in post_tokens if len(p) >= 4 and len(t) >= 4):
+                hits += 1
+            elif t.isdigit() and re.search(rf"\b{t}\b", post_norm):
+                hits += 1
+        score = hits / len(q)
+        # kamida yarmi mos kelishi kerak
+        if hits and score >= 0.5:
+            results.append((score, chat_id, message_id, group_id))
+    results.sort(key=lambda r: -r[0])
+    return results[:MAX_RESULTS]
 
 
-# ----------------------------------------------------------------------------
-# MATN USLUBI (Telegramda CSS yo'q, shuning uchun maxsus Unicode harflar ishlatamiz)
-# STYLE:  "bold"  -> 𝗤𝗮𝗹𝗶𝗻  |  "smallcaps" -> ǫᴀʟɪɴ  |  "plain" -> oddiy
-# ----------------------------------------------------------------------------
-STYLE = "bold"
-
-_SC = dict(zip("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ"))
-
-
-def _bold(ch: str) -> str:
-    if "A" <= ch <= "Z":
-        return chr(0x1D5D4 + ord(ch) - ord("A"))
-    if "a" <= ch <= "z":
-        return chr(0x1D5EE + ord(ch) - ord("a"))
-    if "0" <= ch <= "9":
-        return chr(0x1D7EC + ord(ch) - ord("0"))
-    return ch
+def group_message_ids(chat_id, message_id, group_id):
+    if not group_id:
+        return [message_id]
+    rows = db.execute(
+        "SELECT message_id FROM posts WHERE chat_id=? AND group_id=? ORDER BY message_id",
+        (chat_id, group_id),
+    ).fetchall()
+    return [r[0] for r in rows] or [message_id]
 
 
-def fancy(text: str) -> str:
-    if STYLE == "bold":
-        return "".join(_bold(c) for c in text)
-    if STYLE == "smallcaps":
-        return "".join(_SC.get(c.lower(), c) for c in text)
-    return text
-
-
-# ----------------------------------------------------------------------------
-# FOYDALANUVCHI TILI
-# ----------------------------------------------------------------------------
-def load_users() -> dict:
-    try:
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-USERS = load_users()
-
-
-def get_lang(uid: int) -> str:
-    return USERS.get(str(uid), "uz")
-
-
-def set_lang(uid: int, lang: str):
-    USERS[str(uid)] = lang
-    try:
-        with open(USERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(USERS, f)
-    except OSError:
-        pass
-
-
-# ----------------------------------------------------------------------------
-# KLAVIATURALAR
-# ----------------------------------------------------------------------------
-def lang_kb() -> InlineKeyboardMarkup:
-    b = InlineKeyboardBuilder()
-    b.button(text="🇺🇿 O'zbekcha", callback_data="lang:uz")
-    b.button(text="🇷🇺 Русский", callback_data="lang:ru")
-    b.adjust(2)
-    return b.as_markup()
-
-
-def menu_kb(lang: str) -> InlineKeyboardMarkup:
-    b = InlineKeyboardBuilder()
-    for key, names in CATEGORIES.items():
-        b.button(text=names[lang], callback_data=f"cat:{key}")
-    b.adjust(2)
-    b.row(InlineKeyboardButton(text=T["contact"][lang], callback_data="contact"),
-          InlineKeyboardButton(text=T["location"][lang], callback_data="loc"))
-    b.row(InlineKeyboardButton(text=T["lang"][lang], callback_data="chlang"))
-    return b.as_markup()
-
-
-def products_kb(cat: str, lang: str) -> InlineKeyboardMarkup:
-    b = InlineKeyboardBuilder()
-    for i, p in enumerate(CATALOG.get(cat, [])):
-        b.button(text=p["name"], callback_data=f"prod:{cat}:{i}")
-    b.adjust(1)
-    b.row(InlineKeyboardButton(text=T["back"][lang], callback_data="menu"))
-    return b.as_markup()
-
-
-def product_kb(cat: str, lang: str) -> InlineKeyboardMarkup:
-    b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text=T["order"][lang], url=f"https://t.me/{ADMIN_USERNAME}"))
-    b.row(InlineKeyboardButton(text=T["back"][lang], callback_data=f"cat:{cat}"))
-    return b.as_markup()
-
-
-def info_kb(page: int, lang: str) -> InlineKeyboardMarkup:
-    last = len(INFO[lang]) - 1
-    back_cb = "chlang" if page == 0 else f"info:{page - 1}"
-    next_cb = "menu" if page == last else f"info:{page + 1}"
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=T["prev"][lang], callback_data=back_cb),
-        InlineKeyboardButton(text=T["next"][lang], callback_data=next_cb),
-    ]])
-
-
-def back_kb(lang: str, extra=None) -> InlineKeyboardMarkup:
-    rows = []
-    if extra:
-        rows.append(extra)
-    rows.append([InlineKeyboardButton(text=T["back"][lang], callback_data="menu")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def cat_image(cat: str) -> str:
-    return f"images/cat_{cat}.jpg"
-
-
-# ----------------------------------------------------------------------------
-# YORDAMCHI: eski xabarni o'chirib, yangisini yuborish (rasm <-> matn almashishi uchun)
-# ----------------------------------------------------------------------------
-async def show(call: CallbackQuery, text: str, kb, photo: str | None = None):
-    try:
-        await call.message.delete()
-    except Exception:
-        pass
-    if photo and os.path.exists(photo):
-        await call.message.answer_photo(FSInputFile(photo), caption=text, reply_markup=kb)
-    else:
-        await call.message.answer(text, reply_markup=kb)
-
-
-# ----------------------------------------------------------------------------
-# HANDLERLAR
-# ----------------------------------------------------------------------------
+# ================== BOT ==================
 dp = Dispatcher()
 
 
-@dp.message(CommandStart())
-async def start(msg: Message):
-    await msg.answer(T["choose_lang"]["uz"], reply_markup=lang_kb())
+def save_post(chat_id, message_id, group_id, text):
+    old = db.execute(
+        "SELECT text FROM posts WHERE chat_id=? AND message_id=?", (chat_id, message_id)
+    ).fetchone()
+    if old and not text:
+        text = old[0]  # tahrirda matn bo'sh kelsa, eskisini yo'qotmaymiz
+    db.execute(
+        "INSERT OR REPLACE INTO posts VALUES (?,?,?,?)",
+        (chat_id, message_id, group_id, text or ""),
+    )
+    db.commit()
 
 
-@dp.callback_query(F.data == "chlang")
-async def change_lang(call: CallbackQuery):
-    await show(call, T["choose_lang"]["uz"], lang_kb())
-    await call.answer()
+def post_text(m: Message) -> str:
+    return m.caption or m.text or ""
 
 
-@dp.callback_query(F.data.startswith("lang:"))
-async def pick_lang(call: CallbackQuery):
-    lang = call.data.split(":")[1]
-    set_lang(call.from_user.id, lang)
-    await show(call, INFO[lang][0], info_kb(0, lang), WELCOME_IMAGE)
-    await call.answer()
+def album_text(chat_id, group_id, text):
+    """Albomda caption faqat bitta rasmda bo'ladi, qolganlarga ham ulashamiz."""
+    if group_id and text:
+        db.execute(
+            "UPDATE posts SET text=? WHERE chat_id=? AND group_id=? AND text=''",
+            (text, chat_id, group_id),
+        )
+        db.commit()
 
 
-@dp.callback_query(F.data.startswith("info:"))
-async def info_page(call: CallbackQuery):
-    lang = get_lang(call.from_user.id)
-    page = int(call.data.split(":")[1])
-    await show(call, INFO[lang][page], info_kb(page, lang), WELCOME_IMAGE)
-    await call.answer()
-
-
-@dp.callback_query(F.data == "menu")
-async def to_menu(call: CallbackQuery):
-    lang = get_lang(call.from_user.id)
-    await show(call, T["choose_cat"][lang], menu_kb(lang), MENU_IMAGE)
-    await call.answer()
-
-
-@dp.callback_query(F.data == "contact")
-async def contact(call: CallbackQuery):
-    lang = get_lang(call.from_user.id)
-    text = f"{T['contact'][lang]}\n\n{T['contact_text'][lang]}\n\n{PHONES_TXT}\n💬 @{ADMIN_USERNAME}"
-    write = [InlineKeyboardButton(text=T["write"][lang], url=f"https://t.me/{ADMIN_USERNAME}")]
-    await show(call, text, back_kb(lang, write))
-    await call.answer()
-
-
-@dp.callback_query(F.data == "loc")
-async def location(call: CallbackQuery):
-    lang = get_lang(call.from_user.id)
-    if LOCATION_LAT is None or LOCATION_LON is None:
-        text = f"{T['location'][lang]}\n\n{T['soon'][lang]}\n\n{PHONES_TXT}"
-        await show(call, text, back_kb(lang))
-        await call.answer()
+@dp.channel_post()
+@dp.edited_channel_post()
+async def on_channel_post(m: Message):
+    if CHANNEL_ID and m.chat.id != CHANNEL_ID:
         return
-    try:
-        await call.message.delete()
-    except Exception:
-        pass
-    await call.message.answer_location(LOCATION_LAT, LOCATION_LON)
-    text = T["location"][lang] + (f"\n\n{ADDRESS}" if ADDRESS else "") + f"\n\n{PHONES_TXT}"
-    await call.message.answer(text, reply_markup=back_kb(lang))
-    await call.answer()
+    text = post_text(m)
+    save_post(m.chat.id, m.message_id, m.media_group_id, text)
+    album_text(m.chat.id, m.media_group_id, text)
+    logging.info("Post saqlandi: %s/%s", m.chat.id, m.message_id)
 
 
-@dp.callback_query(F.data.startswith("cat:"))
-async def open_cat(call: CallbackQuery):
-    lang = get_lang(call.from_user.id)
-    cat = call.data.split(":")[1]
-    title = CATEGORIES[cat][lang]
-    if not CATALOG.get(cat):
-        await show(call, f"{title}\n\n{T['soon'][lang]}", back_kb(lang), cat_image(cat))
-    else:
-        await show(call, f"{title}\n\n{T['choose_prod'][lang]}", products_kb(cat, lang), cat_image(cat))
-    await call.answer()
+@dp.message(Command("start"))
+async def start(m: Message):
+    await m.answer(
+        "Assalomu alaykum! 👋\n"
+        "Qanday mahsulot kerakligini yozing, masalan:\n"
+        "• Nike Vapor 17 butsi\n"
+        "• suzish shapkasi\n\n"
+        "Mavjud bo'lsa, rasmi va narxini yuboraman."
+    )
 
 
-@dp.callback_query(F.data.startswith("prod:"))
-async def open_product(call: CallbackQuery):
-    lang = get_lang(call.from_user.id)
-    _, cat, idx = call.data.split(":")
-    p = CATALOG[cat][int(idx)]
-    e = p.get("emoji", "🔥")
-    title = p.get("title", p["name"])
-    if p.get("price"):
-        price_txt = fancy(f"{p['price']:,}".replace(",", "."))
-    else:
-        price_txt = fancy(T["negotiable"][lang])
-    desc = p.get("desc", {}).get(lang)
-    lines = [f"{e}{fancy(title)}{e}"]
-    if desc:
-        lines.append(desc)
-    lines += [
-        f"{fancy(T['size'][lang])}: {fancy(p['sizes'])}",
-        fancy(T["quality"][lang]),
-        f"{fancy(T['price'][lang])}💸:{price_txt}",
-        fancy(T["bonus"][lang]),
-        f"@{ADMIN_USERNAME}",
-        PHONES_TXT,
-    ]
-    text = "\n".join(lines)
-    photo = p.get("photo")
-    if not photo or not os.path.exists(photo):
-        photo = FALLBACK_PHOTO or cat_image(cat)
-    await show(call, text, product_kb(cat, lang), photo)
-    await call.answer()
-
-
-# ----------------------------------------------------------------------------
-# ADMIN: rasm yuklash (botning o'ziga rasm yuboring, izohga mahsulot nomini yozing)
-# ----------------------------------------------------------------------------
 @dp.message(Command("id"))
-async def my_id(msg: Message):
-    await msg.answer(f"Sizning ID: {msg.from_user.id}\nADMIN_ID={msg.from_user.id}")
+async def my_id(m: Message):
+    await m.answer(f"Sizning ID: {m.from_user.id}")
 
 
-def _all_products():
-    for cat, items in CATALOG.items():
-        if cat == "new":      # Yangiliklar — boshqa bo'limlardan takrorlanadi
+@dp.message(Command("count"))
+async def count(m: Message):
+    if m.from_user.id in ADMIN_IDS:
+        n = db.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+        await m.answer(f"Bazada {n} ta post bor.")
+
+
+@dp.message(F.forward_origin.type == "channel")
+async def import_forward(m: Message):
+    """Admin eski postni botga forward qilsa, bazaga qo'shiladi."""
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    origin = m.forward_origin
+    if CHANNEL_ID and origin.chat.id != CHANNEL_ID:
+        return
+    text = post_text(m)
+    save_post(origin.chat.id, origin.message_id, m.media_group_id, text)
+    album_text(origin.chat.id, m.media_group_id, text)
+    await m.answer("✅ Qo'shildi", disable_notification=True)
+
+
+@dp.message(F.text)
+async def on_text(m: Message, bot: Bot):
+    found = search(m.text)
+    if not found:
+        await m.answer(
+            "Uzr, hurmatli mijoz, mahsulot tugabdi, tez orada yana keladi.\n"
+            f"Bog'lanish uchun {CONTACT}"
+        )
+        return
+    await m.answer("Mana shulardan bor 👇")
+    sent = set()
+    for _, chat_id, message_id, group_id in found:
+        key = (chat_id, group_id or message_id)
+        if key in sent:
             continue
-        for p in items:
-            yield cat, p
+        sent.add(key)
+        ids = group_message_ids(chat_id, message_id, group_id)
+        try:
+            await bot.copy_messages(m.chat.id, chat_id, ids)
+        except Exception as e:
+            logging.warning("Yuborib bo'lmadi %s/%s: %s", chat_id, message_id, e)
+    await m.answer(f"Buyurtma uchun: {CONTACT}")
 
 
-@dp.message(Command("rasmlar"))
-async def missing_photos(msg: Message):
-    if msg.from_user.id not in ADMIN_IDS:
-        return
-    lines = [f"• {p['name']}" for _, p in _all_products()
-             if not p.get("photo") or not os.path.exists(p["photo"])]
-    if not lines:
-        await msg.answer("Hamma mahsulotda rasm bor ✅")
-        return
-    await msg.answer(f"Rasmi yo'q mahsulotlar: {len(lines)} ta\nRasm yuborib, izohiga mahsulot nomini yozing.")
-    chunk = ""
-    for line in lines:
-        if len(chunk) + len(line) + 1 > 3500:
-            await msg.answer(chunk)
-            chunk = ""
-        chunk += line + "\n"
-    if chunk:
-        await msg.answer(chunk)
+# ================== RENDER UCHUN VEB-SERVER ==================
+async def health(_):
+    return web.Response(text="ok")
 
 
-@dp.message(F.photo)
-async def save_photo(msg: Message, bot: Bot):
-    if msg.from_user.id not in ADMIN_IDS:
-        return
-    caption = (msg.caption or "").strip()
-    if not caption:
-        await msg.answer("Rasm izohiga mahsulot nomini yozing, masalan: Nike Phantom 6 Elite\n(/rasmlar — rasmi yo'qlar ro'yxati)")
-        return
-    key = _slug(caption)
-    target = None
-    for cat, p in _all_products():
-        if key in (_slug(p["name"]), os.path.splitext(os.path.basename(p.get("photo", "")))[0]):
-            target = p
-            break
-    if not target:
-        await msg.answer("Bunday mahsulot topilmadi. Nomini aynan ro'yxatdagidek yozing (/rasmlar).")
-        return
-    os.makedirs("images", exist_ok=True)
-    file = await bot.get_file(msg.photo[-1].file_id)
-    await bot.download_file(file.file_path, destination=target["photo"])
-    await msg.answer(f"✅ Saqlandi: {target['name']}")
-
-
-# ----------------------------------------------------------------------------
-# Render (Web Service) uchun: PORT'da kichik server. UptimeRobot shu manzilni
-# har 5 daqiqada ochib tursa, bot uxlab qolmaydi.
-# ----------------------------------------------------------------------------
-async def _health(_request):
-    return web.Response(text="SportUp bot ishlayapti ✅")
-
-
-async def start_web():
-    port = os.getenv("PORT")
-    if not port:
-        return
+async def run_web():
     app = web.Application()
-    app.router.add_get("/", _health)
-    app.router.add_get("/health", _health)
+    app.router.add_get("/", health)
     runner = web.AppRunner(app)
     await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(port)).start()
-    print(f"Web server ishga tushdi: port {port}")
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
 
 async def main():
     if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN topilmadi! .env faylga yoki Render Environment'ga BOT_TOKEN=... yozing.")
-    await start_web()
+        raise SystemExit("BOT_TOKEN topilmadi (Render > Environment ga qo'shing)")
     bot = Bot(BOT_TOKEN)
-    await dp.start_polling(bot)
+    await run_web()
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot, allowed_updates=["message", "channel_post", "edited_channel_post"])
 
 
 if __name__ == "__main__":
