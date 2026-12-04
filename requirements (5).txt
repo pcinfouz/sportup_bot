@@ -1,0 +1,4 @@
+python-telegram-bot==21.6
+flask==3.0.3
+httpx>=0.27
+aiopg==1.4.0
