@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN    = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 GEMINI_KEY   = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 ADMIN_ID     = int(os.environ.get("ADMIN_ID", "0"))
 
 CONTACT = "@gayratov"
