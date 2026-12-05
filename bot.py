@@ -1,5 +1,4 @@
 import os
-import time
 import logging
 import asyncio
 import re
@@ -9,7 +8,6 @@ import aiopg
 import httpx
 from flask import Flask
 from telegram import Update, MessageOriginChannel
-from telegram.constants import ChatAction
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler,
     ContextTypes, filters
@@ -22,51 +20,31 @@ BOT_TOKEN    = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 GEMINI_KEY   = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = "gemini-3.5-flash-lite"
-ADMIN_ID     = int(os.environ.get("ADMIN_ID", "0"))
 
-CONTACT_BLOCK = (
-    "📞 Bog'lanish uchun:\n"
-    "👤 @gayratov\n"
-    "👤 @berdaliyev\n"
-    "👤 @berdaliyevw\n"
-    "📱 +998 95 630 80 00\n"
-    "📱 +998 77 625 33 09\n"
-    "📱 +998 95 365 06 07\n"
-    "🌐 https://sportupuz.github.io/sportup/"
+# 👇 Shu yerga o'z Telegram ID'ingizni yozing (botga /status yozsangiz ID'ingizni ko'rsatadi).
+ADMIN_ID = 8973810444
+
+NOT_FOUND_TEXT = (
+    "⚠️ Hozircha bu mahsulot bo\u2018yicha bazada ma\u2019lumot topilmadi.\n"
+    "Lekin xavotir olmang! Menejerlarimiz sizga mavjud modellar, o\u2018lchamlar va narxlar "
+    "bo\u2018yicha darhol to\u2018liq ma\u2019lumot berishadi 👇\n\n"
+    "👨\u200d💼 Menejerlarimiz (Telegram):\n"
+    "▫️ @gayratov\n"
+    "▫️ @berdaliyev\n"
+    "▫️ @berdaliyevw\n\n"
+    "📞 Telefon raqamlarimiz:\n"
+    "▪️ +998 95 630 80 00\n"
+    "▪️ +998 77 625 33 09\n"
+    "▪️ +998 95 365 06 07\n\n"
+    "🌐 Barcha mahsulotlarni saytimizda ko\u2018ring: 👉 https://sportupuz.github.io/sportup/"
 )
-
-SYSTEM_PROMPT = (
-    "Sen SportUp sport do'konining yordamchi botisan. "
-    "Mijoz qaysi tilda yozsa (o'zbek, rus), o'sha tilda, qisqa (1-3 jumla), samimiy va tabiiy javob ber. "
-    "DOIM do'kon nomini faqat 'SportUp' deb yoz. 'Sportup.uz' yoki '.uz' li nom HECH QACHON yozma. "
-    "Narx, razmer, mavjudlikni HECH QACHON o'zingdan to'qima. "
-    "Mijoz so'ragan mahsulot kanal postlari orasidan topilmadi, shuning uchun mahsulot haqida "
-    "so'rasa, hozir topilmadi va menejer aniq javob berishini ayt. "
-    "Salomlashsa yoki oddiy gap yozsa, shunchaki muloyim javob ber va qaysi mahsulot kerakligini so'ra. "
-    "Agar 'sen kimsan', 'kim yaratgan' kabi savol bersa, aynan shunday javob ber: "
-    "'Men SportUp loyihasi tomonidan yaratilgan botman.' "
-    "Telefon, menejer, sayt, havola yoki boshqa kontaktlarni o'zing yozma va o'ylab topma: "
-    "ularni bot o'zi qo'shadi. "
-    "Faqat mijoz kanal yoki Instagram haqida so'rasa: kanal https://t.me/sportup_uz, "
-    "Instagram @sportup_uz. Boshqa hech qanday ma'lumot berma.\n\n"
-    "MUHIM: agar mijozni menejerga yo'naltirish kerak bo'lsa (mahsulot, narx, buyurtma, "
-    "muammo, aloqa, 'sen kimsan' haqida), javobning eng oxiriga aynan [KONTAKT] deb yoz. "
-    "Oddiy suhbat uchun (salom, rahmat, hol-ahvol) [KONTAKT] yozma."
-)
-
-HISTORY = {}   # har bir foydalanuvchining oxirgi xabarlari
-MAX_MSGS = 8
 
 db_pool = None
-http_client = None
 last_gemini_error = "hali xato yo'q"
 
-
-# ---------------- BAZA ----------------
 async def init_db():
-    global db_pool, http_client
+    global db_pool
     db_pool = await aiopg.create_pool(DATABASE_URL)
-    http_client = httpx.AsyncClient(timeout=25)  # bitta ulanish qayta ishlatiladi (tezroq)
     async with db_pool.acquire() as conn:
         async with conn.cursor() as cur:
             await cur.execute("""
@@ -94,29 +72,18 @@ STOP = {"bormi", "bor", "kerak", "qancha", "narxi", "necha", "pul", "bormikan", 
 
 async def search_posts(query):
     words = [w for w in re.split(r"\W+", query.lower()) if len(w) > 2 and w not in STOP]
+    # "butsi", "butsilar", "butsini" hammasi topilishi uchun so'zning boshini olamiz
     stems = list({w[:5] if len(w) > 5 else w for w in words})
     if not stems:
         return []
-    like = "lower(text) LIKE %s"
-    where = " OR ".join([like] * len(stems))
-    # nechta so'z mos kelganiga qarab saralaymiz: "butsi vapor" yozsa, ikkalasi ham bor post birinchi
-    score = " + ".join([f"({like})::int" for _ in stems])
-    sql = (
-        f"SELECT channel_id, message_id, ({score}) AS score FROM posts "
-        f"WHERE {where} ORDER BY score DESC, id DESC LIMIT 8"
-    )
-    params = [f"%{s}%" for s in stems] * 2
+    conditions = " OR ".join(["lower(text) LIKE %s"] * len(stems))
+    sql = f"SELECT channel_id, message_id FROM posts WHERE {conditions} ORDER BY id DESC LIMIT 8"
+    params = [f"%{s}%" for s in stems]
     async with db_pool.acquire() as conn:
         async with conn.cursor() as cur:
             await cur.execute(sql, params)
-            rows = await cur.fetchall()
-    if not rows:
-        return []
-    best = rows[0][2]
-    return [(c, m) for c, m, s in rows if s == best]  # faqat eng mos kelganlari
+            return await cur.fetchall()
 
-
-# ---------------- AI ----------------
 GREETINGS = {"salom", "assalomu", "assalom", "hi", "hello", "hey", "привет", "ola"}
 FAREWELLS = {"xayr", "hayr", "bye", "goodbye"}
 THANKS    = {"rahmat", "raxmat", "tashakkur", "спасибо"}
@@ -128,43 +95,42 @@ def classify(text):
     if tokens & THANKS:    return "thanks"
     return "product"
 
-async def ask_gemini(question, user_id=0):
+async def ask_gemini(question):
     global last_gemini_error
     if not GEMINI_KEY:
         last_gemini_error = "GEMINI_API_KEY Render'da yo'q yoki bo'sh"
         return None
+    prompt = (
+        "Sen sportup.uz sport do'konining aqlli yordamchi botisan. O'zbek tilida, qisqa (2-3 jumla), "
+        "do'stona va muloyim javob ber. Do'kon sport poyabzali, kiyim va aksessuarlar sotadi.\n"
+        "QOIDA: Agar foydalanuvchi biror mahsulot, model, o'lcham, narx yoki mavjudlik haqida so'rasa, "
+        "faqat bitta so'z yoz: NOPRODUCT (boshqa hech narsa yozma). "
+        "Aks holda (salomlashish, kim ekaning, do'kon haqida umumiy savol, maslahat) oddiy javob ber. "
+        "Narx yoki mavjudlikni o'zingdan to'qima.\n\n"
+        f"Foydalanuvchi: {question}"
+    )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    hist = list(HISTORY.get(user_id, []))
-    body = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": hist + [{"role": "user", "parts": [{"text": question}]}],
-        "generationConfig": {"maxOutputTokens": 300},
-    }
-    for attempt in range(2):  # xato bo'lsa 1 marta qayta urinadi
-        try:
-            r = await http_client.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body)
-            if r.status_code == 200:
-                answer = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-                h = HISTORY.setdefault(user_id, [])
-                h.append({"role": "user", "parts": [{"text": question}]})
-                h.append({"role": "model", "parts": [{"text": answer}]})
-                del h[:-MAX_MSGS]
-                return answer
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(
+                url,
+                headers={"x-goog-api-key": GEMINI_KEY},
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+            )
+        if r.status_code != 200:
             last_gemini_error = f"{r.status_code}: {r.text[:400]}"
             logger.error(f"Gemini {last_gemini_error}")
-            if r.status_code not in (429, 500, 503):
-                return None
-        except Exception as e:
-            last_gemini_error = f"{type(e).__name__}: {e}"
-            logger.error(f"Gemini xato: {e}")
-        await asyncio.sleep(1)
-    return None
+            return None
+        data = r.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception as e:
+        last_gemini_error = f"{type(e).__name__}: {e}"
+        logger.error(f"Gemini xato: {e}")
+        return None
 
-
-# ---------------- HANDLERLAR ----------------
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Assalomu alaykum! 👋 SportUp botiga xush kelibsiz.\n"
+        "Assalomu alaykum! 👋 Sportup.uz botiga xush kelibsiz.\n"
         "Qaysi mahsulot kerakligini yozing, men kanaldan topib beraman."
     )
 
@@ -196,6 +162,7 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     text = (msg.text or msg.caption).strip()
 
+    # Admin kanaldan forward qilsa, eski postni bazaga saqlaydi
     origin = msg.forward_origin
     if ADMIN_ID and msg.from_user.id == ADMIN_ID and isinstance(origin, MessageOriginChannel):
         await save_post(origin.chat.id, origin.message_id, text)
@@ -213,13 +180,13 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Arzimaydi! 😊 Boshqa mahsulot kerak bo'lsa ayting.")
         return
 
-    await ctx.bot.send_chat_action(msg.chat_id, ChatAction.TYPING)
     results = await search_posts(text)
 
     if results:
         await msg.reply_text(f"Topildi! {len(results)} ta mahsulot 👇")
         for channel_id, message_id in results:
             try:
+                # copy_message rasm + matnni "forwarded" yozuvisiz yuboradi
                 await ctx.bot.copy_message(
                     chat_id=msg.chat_id,
                     from_chat_id=channel_id,
@@ -228,26 +195,12 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 logger.warning(f"Yuborib bo'lmadi: {e}")
     else:
-        ai_reply = await ask_gemini(text, msg.from_user.id)
-        if ai_reply:
-            need_contact = "[KONTAKT]" in ai_reply
-            ai_reply = ai_reply.replace("[KONTAKT]", "").strip()
-            # Telegram "Sportup.uz" ni havolaga aylantirmasligi uchun
-            ai_reply = re.sub(r"sportup\.uz", "SportUp", ai_reply, flags=re.I)
-            if need_contact:
-                ai_reply += "\n\n" + CONTACT_BLOCK
+        ai_reply = await ask_gemini(text)
+        if ai_reply and "NOPRODUCT" not in ai_reply.upper():
             await msg.reply_text(ai_reply)
         else:
-            await msg.reply_text(
-                "Uzr, hurmatli mijoz! 🙏\n\n"
-                "Siz qidirayotgan mahsulot hozircha mavjud emas yoki tugagan.\n"
-                "Tez orada yangi mahsulotlar keladi!\n\n"
-                + CONTACT_BLOCK + "\n\n"
-                "Xizmatimizdan foydalanganingiz uchun rahmat! 😊"
-            )
+            await msg.reply_text(NOT_FOUND_TEXT, disable_web_page_preview=True)
 
-
-# ---------------- WEB + UXLAMASLIK ----------------
 flask_app = Flask(__name__)
 
 @flask_app.route("/")
@@ -258,33 +211,14 @@ def run_flask():
     port = int(os.environ.get("PORT", 10000))
     flask_app.run(host="0.0.0.0", port=port)
 
-def self_ping():
-    """Zaxira: har 10 daqiqada o'z manziliga so'rov yuboradi (Render uxlamasligi uchun)."""
-    url = os.environ.get("RENDER_EXTERNAL_URL")
-    if not url:
-        return
-    time.sleep(60)
-    while True:
-        try:
-            httpx.get(url, timeout=15)
-        except Exception:
-            pass
-        time.sleep(600)
-
 async def post_init(app):
     await init_db()
 
 def main():
+    # Python 3.14 da event loop avtomatik yaratilmaydi, shuning uchun o'zimiz yaratamiz
     asyncio.set_event_loop(asyncio.new_event_loop())
     Thread(target=run_flask, daemon=True).start()
-    Thread(target=self_ping, daemon=True).start()
-    app = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .concurrent_updates(True)  # bir odamning sekin so'rovi boshqalarni kutdirmaydi
-        .build()
-    )
+    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(MessageHandler(filters.ChatType.CHANNEL, handle_channel_post))
